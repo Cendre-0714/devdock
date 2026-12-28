@@ -1,5 +1,23 @@
 export type Role = 'user' | 'assistant';
 
+export type CompareStatus = 'streaming' | 'done' | 'error' | 'stopped';
+
+/** 对比模式里单个模型的回答 */
+export interface CompareAnswer {
+  id: string;
+  profileId: string;
+  /** 档案名，如 DeepSeek */
+  label: string;
+  /** 模型 ID */
+  model: string;
+  content: string;
+  reasoning?: string;
+  status: CompareStatus;
+  errorText?: string;
+  startedAt: number;
+  elapsedMs?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: Role;
@@ -7,6 +25,18 @@ export interface ChatMessage {
   reasoning?: string;
   error?: boolean;
   ts: number;
+  /** 对比模式的并排回答；未选中的对比轮次不进主历史，选中后 content=选中回答 */
+  compare?: { answers: CompareAnswer[]; chosenId?: string };
+}
+
+/** 一个可独立配置的供应商档案（对比模式多选的对象） */
+export interface ProviderProfile {
+  id: string;
+  name: string;
+  provider: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
 }
 
 export interface Chat {
@@ -28,6 +58,10 @@ export interface Settings {
   localCtx: number;
   /** 本地模型 top_p */
   localTopP: number;
+  /** 对比模式的供应商档案（每个可独立填地址/Key/模型） */
+  profiles: ProviderProfile[];
+  /** 对比模式勾选的档案 id */
+  compareProfileIds: string[];
 }
 
 /** 本地模型预置（开箱配置，用户不用手填）。
@@ -87,6 +121,24 @@ export const PRESETS: { id: string; name: string; baseUrl: string; model: string
   },
 ];
 
+/** 由预置供应商生成默认档案列表 */
+export function defaultProfiles(): ProviderProfile[] {
+  return PRESETS.map((p) => ({
+    id: p.id,
+    name: p.name,
+    provider: p.id,
+    baseUrl: p.baseUrl,
+    apiKey: '',
+    model: p.model,
+  }));
+}
+
+/** 档案是否已配置到能发请求（本地模型不用 Key） */
+export function profileConfigured(p: ProviderProfile): boolean {
+  if (p.provider === LOCAL_MODEL.providerId) return true;
+  return Boolean(p.baseUrl.trim() && p.apiKey.trim() && p.model.trim());
+}
+
 export const DEFAULT_SETTINGS: Settings = {
   provider: 'deepseek',
   baseUrl: PRESETS[1].baseUrl,
@@ -96,4 +148,6 @@ export const DEFAULT_SETTINGS: Settings = {
   historyRounds: 20,
   localCtx: 4096,
   localTopP: 0.95,
+  profiles: defaultProfiles(),
+  compareProfileIds: ['deepseek', LOCAL_MODEL.providerId],
 };

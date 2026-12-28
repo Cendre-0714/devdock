@@ -1,4 +1,50 @@
-import { DEFAULT_SETTINGS, type Chat, type Settings } from './types';
+import {
+  DEFAULT_SETTINGS,
+  defaultProfiles,
+  type Chat,
+  type ProviderProfile,
+  type Settings,
+} from './types';
+
+/** 档案列表归一化：以预置档案为骨架合并已保存的，缺失补默认；旧版单档案配置迁移进对应档案 */
+function normalizeProfiles(saved: Partial<Settings>): ProviderProfile[] {
+  const base = defaultProfiles();
+  const savedList = Array.isArray(saved.profiles) ? saved.profiles : [];
+  const merged = base.map((d) => {
+    const s = savedList.find((p) => p && p.id === d.id);
+    if (!s) return d;
+    return {
+      ...d,
+      name: typeof s.name === 'string' && s.name ? s.name : d.name,
+      baseUrl: typeof s.baseUrl === 'string' ? s.baseUrl : d.baseUrl,
+      apiKey: typeof s.apiKey === 'string' ? s.apiKey : '',
+      model: typeof s.model === 'string' ? s.model : d.model,
+    };
+  });
+  // 用户额外保存的自定义档案（非预置 id）保留
+  for (const s of savedList) {
+    if (s && typeof s.id === 'string' && !merged.some((p) => p.id === s.id)) {
+      merged.push({
+        id: s.id,
+        name: typeof s.name === 'string' && s.name ? s.name : s.id,
+        provider: typeof s.provider === 'string' ? s.provider : 'custom',
+        baseUrl: typeof s.baseUrl === 'string' ? s.baseUrl : '',
+        apiKey: typeof s.apiKey === 'string' ? s.apiKey : '',
+        model: typeof s.model === 'string' ? s.model : '',
+      });
+    }
+  }
+  // 迁移：旧版只有顶层 provider/baseUrl/apiKey/model，把已填的同步进对应档案（档案为空时）
+  if (typeof saved.provider === 'string') {
+    const target = merged.find((p) => p.id === saved.provider);
+    if (target && !target.apiKey && typeof saved.apiKey === 'string' && saved.apiKey) {
+      target.apiKey = saved.apiKey;
+      if (typeof saved.baseUrl === 'string' && saved.baseUrl) target.baseUrl = saved.baseUrl;
+      if (typeof saved.model === 'string' && saved.model) target.model = saved.model;
+    }
+  }
+  return merged;
+}
 
 const SETTINGS_KEY = 'devdock.settings.v1';
 const CHATS_KEY = 'devdock.chats.v1';
@@ -24,6 +70,16 @@ export function loadSettings(): Settings {
         typeof saved.localTopP === 'number' && Number.isFinite(saved.localTopP)
           ? Math.min(1, Math.max(0.1, saved.localTopP))
           : DEFAULT_SETTINGS.localTopP,
+      profiles: normalizeProfiles(saved),
+      compareProfileIds: (() => {
+        const profiles = normalizeProfiles(saved);
+        const ids = Array.isArray(saved.compareProfileIds)
+          ? saved.compareProfileIds.filter(
+              (id): id is string => typeof id === 'string' && profiles.some((p) => p.id === id),
+            )
+          : DEFAULT_SETTINGS.compareProfileIds;
+        return ids.length ? ids : DEFAULT_SETTINGS.compareProfileIds;
+      })(),
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

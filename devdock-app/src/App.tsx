@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, PanelLeft, RotateCcw, Settings2, SquarePen } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Columns2,
+  Copy,
+  PanelLeft,
+  RotateCcw,
+  Settings2,
+  Square,
+  SquarePen,
+} from 'lucide-react';
 import Markdown from './components/Markdown';
 import Composer from './components/Composer';
 import SettingsSheet from './components/SettingsSheet';
@@ -8,11 +18,31 @@ import Welcome from './components/Welcome';
 import { loadChats, loadSettings, saveChats, saveSettings, uid } from './lib/storage';
 import { streamChat } from './lib/api';
 import { ensureWebModel } from './lib/webllm';
-import { LOCAL_MODEL, type Chat, type ChatMessage, type Settings } from './lib/types';
+import {
+  LOCAL_MODEL,
+  profileConfigured,
+  type Chat,
+  type ChatMessage,
+  type CompareAnswer,
+  type ProviderProfile,
+  type Settings,
+} from './lib/types';
 
 function makeTitle(text: string): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   return clean.length > 20 ? `${clean.slice(0, 20)}…` : clean || '新对话';
+}
+
+/** 粗估 token 数：中文约 1 字 1 个，英文约 4 字符 1 个 */
+function estTokens(text: string): number {
+  if (!text) return 0;
+  const cjk = (text.match(/[　-鿿豈-﫿]/g) || []).length;
+  return Math.max(1, Math.ceil(cjk + (text.length - cjk) / 4));
+}
+
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 export default function App() {
@@ -21,11 +51,14 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
+  const [compareStreaming, setCompareStreaming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const compareAbortsRef = useRef(new Map<string, AbortController>());
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const toastTimer = useRef<number | null>(null);
@@ -86,18 +119,25 @@ export default function App() {
     abortRef.current?.abort();
     abortRef.current = null;
     setStreaming(false);
+    for (const ctrl of compareAbortsRef.current.values()) ctrl.abort();
+  };
+
+  /** 组装发送历史：报错不进、未选中的对比轮次不进；只带最近 N 轮 */
+  const buildWire = (historyWithUser: ChatMessage[]) => {
+    const rounds = Math.min(200, Math.max(1, settings.historyRounds || 20));
+    const usable = historyWithUser.filter(
+      (m) => !m.error && m.content.trim().length > 0 && (!m.compare || m.compare.chosenId),
+    );
+    const tail = usable.slice(-rounds * 2);
+    while (tail.length && tail[0].role !== 'user') tail.shift();
+    return tail.map((m) => ({ role: m.role, content: m.content }));
   };
 
   const runCompletion = async (chatId: string, historyWithUser: ChatMessage[], assistantId: string) => {
     setStreaming(true);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    // 报错消息不进历史；只带最近 N 轮，避免长对话烧 token / 超上下文
-    const rounds = Math.min(200, Math.max(1, settings.historyRounds || 20));
-    const usable = historyWithUser.filter((m) => !m.error && m.content.trim().length > 0);
-    const tail = usable.slice(-rounds * 2);
-    while (tail.length && tail[0].role !== 'user') tail.shift();
-    const wire = tail.map((m) => ({ role: m.role, content: m.content }));
+    const wire = buildWire(historyWithUser);
 
     let sawText = false;
     let sawReasoning = false;
@@ -147,9 +187,185 @@ export default function App() {
     }
   };
 
+  const patchAnswer = (
+    chatId: string,
+    msgId: string,
+    answerId: string,
+    fn: (a: CompareAnswer) => CompareAnswer,
+  ) => {
+    patchMessage(chatId, msgId, (m) =>
+      m.compare
+        ? { ...m, compare: { ...m.compare, answers: m.compare.answers.map((a) => (a.id === answerId ? fn(a) : a)) } }
+        : m,
+    );
+  };
+
+  /** 对比模式：同一问题并行发给多个档案，各自流式，互不拖垮 */
+  const runCompare = async (
+    chatId: string,
+    historyWithUser: ChatMessage[],
+    msgId: string,
+    profiles: ProviderProfile[],
+    answers: CompareAnswer[],
+  ) => {
+    const wire = buildWire(historyWithUser);
+    setCompareStreaming(true);
+    const jobs = profiles.map(async (profile, i) => {
+      const answer = answers[i];
+      const ctrl = new AbortController();
+      compareAbortsRef.current.set(answer.id, ctrl);
+      let sawText = false;
+      let sawReasoning = false;
+      try {
+        await streamChat({
+          settings: {
+            ...settings,
+            provider: profile.provider,
+            baseUrl: profile.baseUrl,
+            apiKey: profile.apiKey,
+            model: profile.model,
+          },
+          history: wire,
+          signal: ctrl.signal,
+          onDelta: (d) => {
+            sawText = true;
+            patchAnswer(chatId, msgId, answer.id, (a) => ({
+              ...a,
+              content: a.content + d,
+              elapsedMs: Date.now() - a.startedAt,
+            }));
+          },
+          onReasoning: (d) => {
+            sawReasoning = true;
+            patchAnswer(chatId, msgId, answer.id, (a) => ({
+              ...a,
+              reasoning: (a.reasoning || '') + d,
+              elapsedMs: Date.now() - a.startedAt,
+            }));
+          },
+        });
+        patchAnswer(chatId, msgId, answer.id, (a) => ({
+          ...a,
+          status: 'done',
+          elapsedMs: Date.now() - a.startedAt,
+          content:
+            a.content ||
+            (sawReasoning || a.reasoning?.trim()
+              ? '（模型只返回了思考过程，没有正文。）'
+              : sawText
+                ? a.content
+                : '模型这次没返回内容。'),
+        }));
+      } catch (err) {
+        const name = (err as Error).name;
+        if (name === 'AbortError') {
+          patchAnswer(chatId, msgId, answer.id, (a) => ({
+            ...a,
+            status: 'stopped',
+            elapsedMs: Date.now() - a.startedAt,
+          }));
+        } else {
+          patchAnswer(chatId, msgId, answer.id, (a) => ({
+            ...a,
+            status: 'error',
+            errorText: (err as Error).message || '请求出错了',
+            elapsedMs: Date.now() - a.startedAt,
+          }));
+        }
+      } finally {
+        compareAbortsRef.current.delete(answer.id);
+      }
+    });
+    await Promise.allSettled(jobs);
+    setCompareStreaming(false);
+  };
+
+  const stopAnswer = (answerId: string) => {
+    compareAbortsRef.current.get(answerId)?.abort();
+  };
+
+  const chooseAnswer = (chatId: string, msgId: string, answer: CompareAnswer) => {
+    patchMessage(chatId, msgId, (m) =>
+      m.compare
+        ? { ...m, content: answer.content, reasoning: answer.reasoning, compare: { ...m.compare, chosenId: answer.id } }
+        : m,
+    );
+    showToast(`已选 ${answer.label} 的回答并入对话，继续聊吧`);
+  };
+
+  const copyAnswer = async (answer: CompareAnswer) => {
+    try {
+      await navigator.clipboard.writeText(answer.content);
+      showToast('已复制这个回答');
+    } catch {
+      showToast('复制失败，长按文本手动复制');
+    }
+  };
+
+  const toggleCompareProfile = (profileId: string) => {
+    const ids = settings.compareProfileIds.includes(profileId)
+      ? settings.compareProfileIds.filter((id) => id !== profileId)
+      : [...settings.compareProfileIds, profileId];
+    setSettings({ ...settings, compareProfileIds: ids });
+  };
+
+  const sendCompare = (text: string) => {
+    const profiles = settings.profiles.filter(
+      (p) => settings.compareProfileIds.includes(p.id) && profileConfigured(p),
+    );
+    if (profiles.length < 2) {
+      setSettingsOpen(true);
+      showToast('对比至少勾选 2 个已配置的档案（没填 Key 的先去设置填）');
+      return;
+    }
+    const userMsg: ChatMessage = { id: uid(), role: 'user', content: text, ts: Date.now() };
+    const msgId = uid();
+    const answers: CompareAnswer[] = profiles.map((p) => ({
+      id: uid(),
+      profileId: p.id,
+      label: p.name,
+      model: p.model,
+      content: '',
+      status: 'streaming',
+      startedAt: Date.now(),
+    }));
+    const compareMsg: ChatMessage = {
+      id: msgId,
+      role: 'assistant',
+      content: '',
+      ts: Date.now(),
+      compare: { answers },
+    };
+    if (!activeChat) {
+      const chatId = uid();
+      setChats((prev) => [
+        { id: chatId, title: makeTitle(text), messages: [userMsg, compareMsg], updatedAt: Date.now() },
+        ...prev,
+      ]);
+      setActiveId(chatId);
+      setDraft('');
+      stickRef.current = true;
+      void runCompare(chatId, [userMsg], msgId, profiles, answers);
+      return;
+    }
+    const history = [...activeChat.messages, userMsg];
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === activeChat.id ? { ...c, messages: [...history, compareMsg], updatedAt: Date.now() } : c,
+      ),
+    );
+    setDraft('');
+    stickRef.current = true;
+    void runCompare(activeChat.id, history, msgId, profiles, answers);
+  };
+
   const send = (preset?: string) => {
     const text = (preset ?? draft).trim();
-    if (!text || streaming) return;
+    if (!text || streaming || compareStreaming) return;
+    if (compareMode) {
+      sendCompare(text);
+      return;
+    }
     if (!configured) {
       setSettingsOpen(true);
       showToast(settings.provider === LOCAL_MODEL.providerId ? '先在设置里下载本地模型' : '先把模型接口填好');
@@ -279,6 +495,16 @@ export default function App() {
             <PanelLeft size={20} strokeWidth={1.75} />
           </button>
           <div className="topbar-title">{activeChat ? activeChat.title : '码坞 · 计算机行业 AI 助手'}</div>
+          <button
+            type="button"
+            className={`icon-btn${compareMode ? ' active' : ''}`}
+            onClick={() => setCompareMode((v) => !v)}
+            aria-label="多模型对比模式"
+            aria-pressed={compareMode}
+            title="多模型对比：同一问题并行问多个模型"
+          >
+            <Columns2 size={19} strokeWidth={1.75} />
+          </button>
           <button type="button" className="icon-btn" onClick={startNewChat} aria-label="新对话">
             <SquarePen size={19} strokeWidth={1.75} />
           </button>
@@ -305,6 +531,90 @@ export default function App() {
                   return (
                     <div className="msg-user" key={m.id}>
                       <div className="bubble">{m.content}</div>
+                    </div>
+                  );
+                }
+                if (m.compare) {
+                  const { answers, chosenId } = m.compare;
+                  return (
+                    <div className="compare-block" key={m.id}>
+                      <div className="compare-head">
+                        <Columns2 size={15} strokeWidth={1.75} />
+                        <span>
+                          多模型对比 · {answers.length} 个模型
+                          {chosenId ? ' · 已选一个并入对话' : ' · 选一个继续聊，未选不进历史'}
+                        </span>
+                      </div>
+                      <div className="compare-grid">
+                        {answers.map((a) => {
+                          const chosen = chosenId === a.id;
+                          return (
+                            <article
+                              className={`compare-card${chosen ? ' chosen' : ''}${chosenId && !chosen ? ' dimmed' : ''}`}
+                              key={a.id}
+                            >
+                              <header className="compare-card-head">
+                                <div className="compare-card-title">
+                                  <strong>{a.label}</strong>
+                                  <span className="compare-model">{a.model}</span>
+                                </div>
+                                <span className={`compare-status ${a.status}`}>
+                                  {a.status === 'streaming'
+                                    ? '生成中'
+                                    : a.status === 'done'
+                                      ? '完成'
+                                      : a.status === 'error'
+                                        ? '出错'
+                                        : '已停止'}
+                                  {a.elapsedMs !== undefined ? ` · ${formatElapsed(a.elapsedMs)}` : ''}
+                                  {a.content ? ` · 约 ${estTokens(a.content)} tokens` : ''}
+                                </span>
+                              </header>
+                              {a.reasoning ? (
+                                <details className="reasoning">
+                                  <summary>思考过程</summary>
+                                  <p>{a.reasoning}</p>
+                                </details>
+                              ) : null}
+                              {a.status === 'error' ? (
+                                <div className="msg-error">
+                                  <AlertCircle size={17} strokeWidth={1.75} style={{ flex: '0 0 auto', marginTop: 2 }} />
+                                  <span>{a.errorText || '请求出错了'}</span>
+                                </div>
+                              ) : a.content ? (
+                                <Markdown text={a.content} />
+                              ) : (
+                                <p style={{ color: 'var(--text-3)', fontSize: 14 }}>正在想…</p>
+                              )}
+                              {a.status === 'streaming' && a.content ? <span className="caret" aria-hidden="true" /> : null}
+                              <footer className="compare-card-foot">
+                                {a.status === 'streaming' ? (
+                                  <button type="button" className="small-btn" onClick={() => stopAnswer(a.id)}>
+                                    <Square size={12} strokeWidth={0} fill="currentColor" />
+                                    停止这个
+                                  </button>
+                                ) : null}
+                                {a.content ? (
+                                  <button type="button" className="small-btn" onClick={() => void copyAnswer(a)}>
+                                    <Copy size={14} strokeWidth={1.75} />
+                                    复制
+                                  </button>
+                                ) : null}
+                                {a.status !== 'streaming' && a.status !== 'error' && a.content ? (
+                                  <button
+                                    type="button"
+                                    className={`small-btn${chosen ? ' chosen-btn' : ''}`}
+                                    onClick={() => activeChat && chooseAnswer(activeChat.id, m.id, a)}
+                                  >
+                                    <Check size={14} strokeWidth={2} />
+                                    {chosen ? '已选这个' : '选这个继续聊'}
+                                  </button>
+                                ) : null}
+                              </footer>
+                            </article>
+                          );
+                        })}
+                      </div>
                     </div>
                   );
                 }
@@ -353,14 +663,45 @@ export default function App() {
           )}
         </div>
 
+        {compareMode ? (
+          <div className="compare-bar" role="group" aria-label="对比模型选择">
+            <span className="compare-bar-label">对比</span>
+            {settings.profiles.map((p) => {
+              const ready = profileConfigured(p);
+              const checked = settings.compareProfileIds.includes(p.id);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`compare-chip${checked ? ' on' : ''}${ready ? '' : ' unready'}`}
+                  aria-pressed={checked}
+                  title={ready ? `${p.name} · ${p.model}` : `${p.name} 还没填 Key，去设置里填`}
+                  onClick={() => toggleCompareProfile(p.id)}
+                >
+                  {checked ? <Check size={13} strokeWidth={2.4} /> : null}
+                  <span>{p.name}</span>
+                  {!ready ? <span className="compare-chip-hint">未配置</span> : null}
+                </button>
+              );
+            })}
+            <button type="button" className="compare-bar-settings" onClick={() => setSettingsOpen(true)}>
+              档案设置
+            </button>
+          </div>
+        ) : null}
+
         <Composer
           value={draft}
           onChange={setDraft}
           onSend={() => send()}
-          streaming={streaming}
+          streaming={streaming || compareStreaming}
           onStop={stopStreaming}
-          modelLabel={settings.model.trim() || '未配置'}
-          configured={configured}
+          modelLabel={
+            compareMode
+              ? `对比 ${settings.profiles.filter((p) => settings.compareProfileIds.includes(p.id) && profileConfigured(p)).length} 个模型`
+              : settings.model.trim() || '未配置'
+          }
+          configured={configured || compareMode}
           onOpenSettings={() => setSettingsOpen(true)}
         />
       </main>

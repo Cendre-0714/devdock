@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
-import { LOCAL_MODEL, PRESETS, type Settings } from '../lib/types';
+import {
+  LOCAL_MODEL,
+  PRESETS,
+  profileConfigured,
+  type ProviderProfile,
+  type Settings,
+} from '../lib/types';
 import {
   cancelLocalDownload,
   deleteLocalModel,
@@ -51,20 +57,57 @@ export default function SettingsSheet({ settings, onChange, onClose, onClearChat
     };
   }, [onClose]);
 
+  /** 顶层单聊配置同步进同 id 档案，对比模式直接能用 */
+  const syncProfile = (next: Settings): Settings => ({
+    ...next,
+    profiles: next.profiles.map((p) =>
+      p.id === next.provider
+        ? { ...p, baseUrl: next.baseUrl, apiKey: next.apiKey, model: next.model }
+        : p,
+    ),
+  });
+
   const patch = (part: Partial<Settings>) => {
-    onChange({ ...settings, ...part });
+    onChange(syncProfile({ ...settings, ...part }));
     if (testResult) setTestResult(null);
+  };
+
+  const patchProfile = (id: string, part: Partial<ProviderProfile>) => {
+    const profiles = settings.profiles.map((p) => (p.id === id ? { ...p, ...part } : p));
+    const edited = profiles.find((p) => p.id === id);
+    // 编辑的正是当前单聊供应商时，顶层字段跟随
+    if (edited && settings.provider === id) {
+      onChange({
+        ...settings,
+        profiles,
+        baseUrl: edited.baseUrl,
+        apiKey: edited.apiKey,
+        model: edited.model,
+      });
+    } else {
+      onChange({ ...settings, profiles });
+    }
+  };
+
+  const toggleCompare = (id: string) => {
+    const ids = settings.compareProfileIds.includes(id)
+      ? settings.compareProfileIds.filter((x) => x !== id)
+      : [...settings.compareProfileIds, id];
+    onChange({ ...settings, compareProfileIds: ids });
   };
 
   const pickProvider = (id: string) => {
     const next = PRESETS.find((p) => p.id === id);
     if (!next) return;
-    if (id === 'custom' || id === LOCAL_MODEL.providerId) {
-      onChange({ ...settings, provider: id, model: next.model });
-      setTestResult(null);
-      return;
-    }
-    onChange({ ...settings, provider: id, baseUrl: next.baseUrl, model: next.model });
+    // 切供应商时优先用档案里已填的地址/Key/模型，没填才用预置
+    const profile = settings.profiles.find((p) => p.id === id);
+    onChange({
+      ...settings,
+      provider: id,
+      baseUrl: profile?.baseUrl || next.baseUrl,
+      apiKey: profile?.apiKey ?? settings.apiKey,
+      model: profile?.model || next.model,
+    });
     setTestResult(null);
   };
 
@@ -239,6 +282,73 @@ export default function SettingsSheet({ settings, onChange, onClose, onClearChat
               ⚠️ 这是 http 明文地址：API Key 和对话会明文传输，安卓 App 内会被拦截无法使用。建议换 https 地址。
             </p>
           ) : null}
+
+          <p className="form-group-label">多模型对比档案</p>
+          <div className="group">
+            {settings.profiles.map((p) => {
+              const ready = profileConfigured(p);
+              const checked = settings.compareProfileIds.includes(p.id);
+              const isLocalProfile = p.provider === LOCAL_MODEL.providerId;
+              return (
+                <div className="profile-row" key={p.id}>
+                  <label className="profile-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleCompare(p.id)}
+                      aria-label={`对比时包含 ${p.name}`}
+                    />
+                    <span className="profile-name">{p.name}</span>
+                    <span className={`profile-state${ready ? ' ok' : ''}`}>
+                      {isLocalProfile ? '本地运行' : ready ? p.model : '未填 Key'}
+                    </span>
+                  </label>
+                  {!isLocalProfile ? (
+                    <details className="profile-edit">
+                      <summary>填地址 / Key / 模型</summary>
+                      <div className="profile-fields">
+                        <input
+                          type="url"
+                          inputMode="url"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          placeholder="API 地址 https://…/v1"
+                          aria-label={`${p.name} API 地址`}
+                          value={p.baseUrl}
+                          onChange={(e) => patchProfile(p.id, { baseUrl: e.target.value })}
+                        />
+                        <input
+                          type="password"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          placeholder="API Key"
+                          aria-label={`${p.name} API Key`}
+                          value={p.apiKey}
+                          onChange={(e) => patchProfile(p.id, { apiKey: e.target.value })}
+                        />
+                        <input
+                          type="text"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          placeholder="模型 ID"
+                          aria-label={`${p.name} 模型 ID`}
+                          value={p.model}
+                          onChange={(e) => patchProfile(p.id, { model: e.target.value })}
+                        />
+                      </div>
+                    </details>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+          <p className="form-hint">
+            对话页点顶栏对比图标进入对比模式：勾选的档案会并行回答同一问题、并排对照。每个档案独立填
+            Key，只存在这台设备；本地模型不用 Key。至少勾 2 个已配置的。
+          </p>
 
           <p className="form-group-label">生成</p>
           <div className="group">
